@@ -1,0 +1,31 @@
+from app.models.domain import (
+    User,
+    UserRole,
+    UserPlan,
+    IndustryType,
+    IndicatorType,
+    ThreatType,
+    SeverityLevel,
+    ThreatSource,
+    Threat,
+    ThreatSourceMapping,
+    Alert,
+    Brand,
+    AuditLog,
+)
+
+__all__ = [
+    "User",
+    "UserRole",
+    "UserPlan",
+    "IndustryType",
+    "IndicatorType",
+    "ThreatType",
+    "SeverityLevel",
+    "ThreatSource",
+    "Threat",
+    "ThreatSourceMapping",
+    "Alert",
+    "Brand",
+    "AuditLog",
+]
