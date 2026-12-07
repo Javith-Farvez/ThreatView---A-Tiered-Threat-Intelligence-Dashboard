@@ -4,9 +4,15 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from app.database.session import get_db
 from app.core.security import decode_access_token
-from app.models.domain import User, UserRole, UserPlan
+from app.models.domain import User, UserRole, UserPlan, RevokedToken
 
 security_scheme = HTTPBearer(auto_error=False)
+
+
+def _is_token_revoked(db: Session, jti: str | None) -> bool:
+    if not jti:
+        return True
+    return db.query(RevokedToken.id).filter(RevokedToken.jti == jti).first() is not None
 
 
 def get_current_user(
@@ -14,8 +20,8 @@ def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme)
 ) -> User:
     """
-    Reusable dependency that extracts and validates the JWT Bearer token
-    and returns the authenticated active User object.
+    Reusable dependency that extracts and validates the JWT Bearer token,
+    checks server-side revocation (jti), and returns the authenticated active User.
     """
     if not credentials or not credentials.credentials:
         raise HTTPException(
@@ -26,10 +32,17 @@ def get_current_user(
     
     token = credentials.credentials
     payload = decode_access_token(token)
-    if not payload or "sub" not in payload:
+    if not payload or "sub" not in payload or "jti" not in payload:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if _is_token_revoked(db, payload.get("jti")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication token has been revoked",
             headers={"WWW-Authenticate": "Bearer"},
         )
     
@@ -58,6 +71,26 @@ def get_current_user(
         )
     
     return user
+
+
+def get_optional_current_user(
+    db: Session = Depends(get_db),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme)
+) -> User | None:
+    """
+    Returns current User if valid non-revoked Bearer token provided, otherwise None without 401 error.
+    """
+    if not credentials or not credentials.credentials:
+        return None
+    try:
+        payload = decode_access_token(credentials.credentials)
+        if not payload or "sub" not in payload or _is_token_revoked(db, payload.get("jti")):
+            return None
+        user_id = int(payload["sub"])
+        return db.query(User).filter(User.id == user_id, User.is_active == True).first()
+    except Exception:
+        return None
+
 
 
 def require_admin(current_user: User = Depends(get_current_user)) -> User:

@@ -1,7 +1,21 @@
 import os
+from pathlib import Path
 from typing import List, Any
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Always resolve backend/.env relative to this file (C:\Project\ThreatView\backend\.env)
+# regardless of the startup working directory.
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+ENV_FILE_PATH = BACKEND_DIR / ".env"
+
+DEFAULT_INSECURE_SECRET_KEYS = {
+    "",
+    "threatview_super_secret_jwt_key_2026_phase1_change_in_prod",
+    "replace_this_with_a_secure_random_64_char_secret_in_production",
+    "changeme",
+    "secret",
+}
 
 
 class Settings(BaseSettings):
@@ -10,14 +24,18 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = Field(default="development")
 
     # Threat Intelligence Feeds Configuration
-    DEMO_MODE: bool = Field(default=True, description="Enable synthetic demo threat ingestion feed")
     INGESTION_INTERVAL_MINUTES: int = Field(default=60, description="Background job sync interval in minutes")
-    ALIENVAULT_OTX_API_KEY: str = Field(default="", description="AlienVault OTX API Key")
+    ALIENVAULT_OTX_API_KEY: str = Field(
+        default="",
+        description="AlienVault OTX API Key",
+        validation_alias=AliasChoices("ALIENVAULT_OTX_API_KEY", "OTX_API_KEY"),
+    )
     PHISHTANK_API_KEY: str = Field(default="", description="PhishTank API Key (Optional)")
     PHISHTANK_FEED_URL: str = Field(
         default="https://data.phishtank.com/data/online-valid.json",
         description="PhishTank Feed Endpoint"
     )
+    FEED_REQUEST_TIMEOUT_SECONDS: int = Field(default=20, description="External threat feed HTTP timeout in seconds")
 
     # Email / SendGrid Configuration
     SENDGRID_API_KEY: str = Field(default="", description="SendGrid API Key")
@@ -29,7 +47,22 @@ class Settings(BaseSettings):
         description="JWT Secret Key"
     )
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 480  # 8 hours
+
+    # Scaling, Shared Rate Limiting & Distributed Locking
+    REDIS_URL: str = Field(default="", description="Required Redis URL in production for shared rate limiting and locks")
+    ALLOW_INMEMORY_RATE_LIMIT_SINGLE_WORKER: bool = Field(
+        default=False,
+        description="Explicit opt-in only when running single-worker without Redis",
+    )
+    TRUSTED_PROXY_IPS: str = Field(
+        default="",
+        description="Comma-separated trusted reverse proxy IPs allowed to supply X-Forwarded-For",
+    )
+    ENABLE_EMBEDDED_SCHEDULER: bool = Field(
+        default=False,
+        description="Keep False for API servers; run dedicated singleton `python -m app.scheduler_worker` instead",
+    )
 
     # Database
     DATABASE_URL: str = Field(
@@ -37,13 +70,16 @@ class Settings(BaseSettings):
         description="PostgreSQL Connection String"
     )
 
-    # CORS
-    CORS_ORIGINS: List[str] = [
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000"
-    ]
+    # CORS (supports both CORS_ORIGINS and CORS_ALLOWED_ORIGINS)
+    CORS_ORIGINS: List[str] = Field(
+        default=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ],
+        validation_alias=AliasChoices("CORS_ORIGINS", "CORS_ALLOWED_ORIGINS"),
+    )
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
@@ -60,8 +96,25 @@ class Settings(BaseSettings):
             return v
         return []
 
+    @model_validator(mode="after")
+    def validate_production_security(self) -> "Settings":
+        if (self.ENVIRONMENT or "").strip().lower() == "production":
+            key = (self.SECRET_KEY or "").strip()
+            if key in DEFAULT_INSECURE_SECRET_KEYS or len(key) < 32:
+                raise ValueError(
+                    "CRITICAL SECURITY CONFIGURATION ERROR: Refusing to start in production "
+                    "with default or weak SECRET_KEY (minimum 32 high-entropy characters required)."
+                )
+            if not (self.REDIS_URL or "").strip() and not self.ALLOW_INMEMORY_RATE_LIMIT_SINGLE_WORKER:
+                raise ValueError(
+                    "CRITICAL PRODUCTION CONFIGURATION ERROR: REDIS_URL must be configured in production "
+                    "for shared multi-worker rate limiting and distributed locks (or explicitly opt into "
+                    "ALLOW_INMEMORY_RATE_LIMIT_SINGLE_WORKER=true for single-worker deployments)."
+                )
+        return self
+
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(ENV_FILE_PATH),
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="ignore"
