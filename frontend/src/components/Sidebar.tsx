@@ -12,6 +12,11 @@ import {
   Users,
   Server,
   Activity,
+  History,
+  Radio,
+  BookmarkCheck,
+  Sliders,
+  Briefcase,
   ShieldCheck
 } from 'lucide-react';
 
@@ -22,10 +27,14 @@ export const Sidebar: React.FC = () => {
     { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
     { name: 'Threat Intelligence', href: '/threats', icon: ShieldAlert },
     { name: 'IoC Search', href: '/ioc-search', icon: Search },
+    { name: 'Investigations', href: '/investigations', icon: Briefcase },
     { name: 'Alerts', href: '/alerts', icon: Bell },
+    { name: 'Alert Rules', href: '/alert-rules', icon: Sliders },
+    { name: 'Watchlist', href: '/watchlist', icon: BookmarkCheck },
     { name: 'Brand Monitoring', href: '/brand-monitoring', icon: Eye },
     { name: 'Reports', href: '/reports', icon: FileText },
     { name: 'Exports', href: '/exports', icon: Download },
+    { name: 'Feed Health', href: '/feed-health', icon: Radio },
     { name: 'Settings', href: '/settings', icon: Settings },
   ];
 
@@ -34,6 +43,7 @@ export const Sidebar: React.FC = () => {
     { name: 'Users', href: '/admin/users', icon: Users },
     { name: 'Threat Sources', href: '/admin/sources', icon: Server },
     { name: 'System Health', href: '/admin/health', icon: Activity },
+    { name: 'Audit Trail', href: '/admin/audit', icon: History },
   ];
 
   return (

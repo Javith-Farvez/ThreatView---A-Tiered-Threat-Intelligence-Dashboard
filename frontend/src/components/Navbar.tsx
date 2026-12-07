@@ -11,7 +11,7 @@ export const Navbar: React.FC = () => {
   const authenticatedNav = [
     { name: 'Dashboard', href: '/dashboard', icon: LayoutDashboard },
     { name: 'IoC Explorer', href: '/threats', icon: Search },
-    { name: 'Feed Sources', href: '/admin/sources', icon: Server },
+    { name: 'Feed Health', href: '/feed-health', icon: Server },
   ];
 
   return (
