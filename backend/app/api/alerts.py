@@ -48,6 +48,7 @@ def get_user_alerts(
         skip=skip,
         limit=limit
     )
+ 
 
 
 @router.put("/{alert_id}/read", response_model=AlertOut)
@@ -86,7 +87,7 @@ def mark_all_alerts_as_read(
     Marks all unread security alerts as read for the current user.
     """
     db.query(Alert).filter(
-        Alert.user_id == current_user.id,
+         Alert.user_id == current_user.id,
         Alert.is_read == False
     ).update({"is_read": True}, synchronize_session=False)
     db.commit()
