@@ -31,7 +31,7 @@ export const IoCSearchPage: React.FC = () => {
   const [recentSearches, setRecentSearches] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem('threatview_recent_searches');
-      return saved ? JSON.parse(saved) : ['185.10.20.30', 'phish-bank-verify.com', 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'];
+      return saved ? JSON.parse(saved) : [];
     } catch {
       return [];
     }
@@ -127,7 +127,7 @@ export const IoCSearchPage: React.FC = () => {
           Investigate Cyber Indicators
         </h1>
         <p className="text-xs sm:text-sm text-slate-400 max-w-xl mx-auto font-sans">
-          Correlate IP addresses, domain names, URLs, emails, and file hashes (MD5, SHA1, SHA256) against global threat intelligence feeds.
+          Correlate IP addresses, domain names, URLs, emails, CVEs, and file hashes (MD5, SHA1, SHA256, SHA512) against real threat intelligence feeds.
         </p>
       </div>
 

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { getThreatById } from '../services/api';
 import { ThreatDetailResponse } from '../types';
+import { IoCRelationshipGraph } from '../components/IoCRelationshipGraph';
 
 export const ThreatDetailPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
@@ -277,36 +278,86 @@ export const ThreatDetailPage: React.FC = () => {
           </div>
 
           {/* 3. Visual Timeline Component */}
-          <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl space-y-6">
-            <div>
-              <span className="text-[10px] font-mono text-cyan-400 uppercase font-bold block">
-                Historical Progression
+          <div className="p-6 rounded-2xl bg-[#141820] border border-zinc-800/90 shadow-xl space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <span className="text-[10px] font-mono text-amber-400/90 uppercase font-bold block">
+                  Chronological Database Evidence
+                </span>
+                <h3 className="text-lg font-semibold text-zinc-100 flex items-center gap-2 mt-0.5">
+                  <Clock className="w-5 h-5 text-amber-400" />
+                  Threat Investigation Timeline
+                </h3>
+              </div>
+              <span className="text-[11px] font-mono text-zinc-400">
+                {data.timeline.length} recorded event{data.timeline.length === 1 ? '' : 's'} (chronological)
               </span>
-              <h3 className="text-lg font-bold text-white flex items-center gap-2 mt-0.5">
-                <Clock className="w-5 h-5 text-cyan-400" />
-                Indicator Timeline
-              </h3>
             </div>
 
-            <div className="relative pl-6 space-y-6 border-l-2 border-slate-800 ml-2">
-              {data.timeline.map((evt, idx) => (
-                <div key={idx} className="relative group">
-                  {/* Timeline Dot */}
-                  <div className="absolute -left-[31px] top-0.5 w-4 h-4 rounded-full bg-slate-950 border-2 border-cyan-400 group-hover:bg-cyan-400 transition-colors"></div>
-                  
-                  <div className="p-4 rounded-xl bg-slate-950 border border-slate-800/80 space-y-1">
-                    <div className="flex items-center justify-between text-xs font-mono">
-                      <span className="font-bold text-cyan-300">{evt.title}</span>
-                      <span className="text-slate-500">{new Date(evt.timestamp).toLocaleString()}</span>
+            {data.timeline.length === 0 ? (
+              <div className="p-6 rounded-xl bg-zinc-950/60 border border-zinc-800 text-center text-xs font-mono text-zinc-500">
+                No timeline events recorded in the database for this indicator.
+              </div>
+            ) : (
+              <div className="relative pl-7 space-y-5 border-l-2 border-zinc-800 ml-2.5">
+                {data.timeline.map((evt, idx) => {
+                  const dotColor =
+                    evt.event_type === 'SEVERITY_CHANGED'
+                      ? 'border-rose-400 group-hover:bg-rose-400'
+                      : evt.event_type === 'ALERT_TRIGGERED' || evt.event_type === 'INVESTIGATION_EVENT'
+                      ? 'border-amber-400 group-hover:bg-amber-400'
+                      : evt.event_type === 'FIRST_DETECTED' || evt.event_type === 'LAST_OBSERVED'
+                      ? 'border-emerald-400 group-hover:bg-emerald-400'
+                      : 'border-zinc-400 group-hover:bg-zinc-400';
+
+                  const titleColor =
+                    evt.event_type === 'SEVERITY_CHANGED'
+                      ? 'text-rose-300'
+                      : evt.event_type === 'ALERT_TRIGGERED' || evt.event_type === 'INVESTIGATION_EVENT'
+                      ? 'text-amber-300'
+                      : evt.event_type === 'FIRST_DETECTED' || evt.event_type === 'LAST_OBSERVED'
+                      ? 'text-emerald-300'
+                      : 'text-zinc-200';
+
+                  return (
+                    <div key={`${evt.event_type}-${idx}`} className="relative group">
+                      {/* Timeline Dot */}
+                      <div
+                        className={`absolute -left-[35px] top-1.5 w-3.5 h-3.5 rounded-full bg-[#0d1117] border-2 transition-colors ${dotColor}`}
+                      />
+
+                      <div className="p-4 rounded-xl bg-[#0e1218] border border-zinc-800/80 space-y-2">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs font-mono">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className={`font-semibold ${titleColor}`}>{evt.title}</span>
+                            {evt.source_name && (
+                              <span className="px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700/80 text-[10px] text-zinc-300">
+                                {evt.source_name}
+                              </span>
+                            )}
+                            {evt.old_severity && evt.new_severity && (
+                              <span className="px-2 py-0.5 rounded bg-rose-950/60 border border-rose-800/70 text-[10px] text-rose-300">
+                                {evt.old_severity} → {evt.new_severity}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-zinc-400 text-[11px] whitespace-nowrap">
+                            {new Date(evt.timestamp).toLocaleString()}
+                          </span>
+                        </div>
+                        <p className="text-xs text-zinc-300 font-sans leading-relaxed">{evt.description}</p>
+                      </div>
                     </div>
-                    <p className="text-xs text-slate-300 font-sans">{evt.description}</p>
-                  </div>
-                </div>
-              ))}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {/* 4. Related Intelligence Section */}
+          {/* 4. Interactive IoC Relationship Graph */}
+          <IoCRelationshipGraph threatId={Number(id)} />
+
+          {/* 5. Related Intelligence Section */}
           <div className="p-6 rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl space-y-6">
             <div>
               <span className="text-[10px] font-mono text-cyan-400 uppercase font-bold block">

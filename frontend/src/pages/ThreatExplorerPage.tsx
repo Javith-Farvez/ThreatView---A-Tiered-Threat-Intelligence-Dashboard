@@ -172,11 +172,12 @@ export const ThreatExplorerPage: React.FC = () => {
               className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-slate-300 text-xs focus:outline-none focus:border-cyan-500 font-mono"
             >
               <option value="">All Types</option>
-              <option value="ip">IPv4 / IPv6</option>
-              <option value="domain">Domain</option>
-              <option value="url">URL</option>
-              <option value="md5">MD5 Hash</option>
-              <option value="sha256">SHA256 Hash</option>
+              <option value="IP">IPv4 / IPv6</option>
+              <option value="DOMAIN">Domain</option>
+              <option value="URL">URL</option>
+              <option value="HASH">File Hash</option>
+              <option value="EMAIL">Email</option>
+              <option value="CVE">CVE</option>
             </select>
 
             {/* Threat Type Filter */}
@@ -186,11 +187,14 @@ export const ThreatExplorerPage: React.FC = () => {
               className="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-slate-300 text-xs focus:outline-none focus:border-cyan-500 font-mono"
             >
               <option value="">All Categories</option>
-              <option value="Ransomware">Ransomware</option>
-              <option value="Phishing">Phishing</option>
-              <option value="Malware">Malware</option>
-              <option value="Botnet">Botnet</option>
-              <option value="Trojan">Trojan</option>
+              <option value="RANSOMWARE">Ransomware</option>
+              <option value="PHISHING">Phishing</option>
+              <option value="MALWARE">Malware</option>
+              <option value="BOTNET">Botnet</option>
+              <option value="TROJAN">Trojan</option>
+              <option value="SPYWARE">Spyware</option>
+              <option value="EXPLOIT">Exploit</option>
+              <option value="SUSPICIOUS">Suspicious</option>
             </select>
           </div>
         </form>
