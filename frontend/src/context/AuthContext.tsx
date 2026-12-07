@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { User, IndustryType } from '../types';
-import { loginUser, registerUser, getProfile } from '../services/auth';
+import { loginUser, registerUser, getProfile, logoutUser } from '../services/auth';
 
 interface AuthContextType {
   user: User | null;
@@ -75,7 +75,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = () => {
-    localStorage.removeItem(TOKEN_KEY);
+    const activeToken = localStorage.getItem(TOKEN_KEY);
+    if (activeToken) {
+      // Revoke JWT server-side via jti blacklist before clearing client state
+      logoutUser().catch(() => {
+        // Token may already be expired/revoked; still clear local session
+      }).finally(() => {
+        localStorage.removeItem(TOKEN_KEY);
+      });
+    } else {
+      localStorage.removeItem(TOKEN_KEY);
+    }
     setToken(null);
     setUser(null);
     setError(null);
