@@ -137,11 +137,12 @@ export const RecentIoCTable: React.FC<RecentIoCTableProps> = ({
             className="px-2.5 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-300 text-xs font-mono focus:outline-none focus:border-cyan-500"
           >
             <option value="">All Types</option>
-            <option value="ip">IPv4 / IPv6</option>
-            <option value="domain">Domain</option>
-            <option value="url">URL</option>
-            <option value="md5">MD5</option>
-            <option value="sha256">SHA256</option>
+            <option value="IP">IPv4 / IPv6</option>
+            <option value="DOMAIN">Domain</option>
+            <option value="URL">URL</option>
+            <option value="HASH">File Hash</option>
+            <option value="EMAIL">Email</option>
+            <option value="CVE">CVE</option>
           </select>
 
         </div>
@@ -236,7 +237,12 @@ export const RecentIoCTable: React.FC<RecentIoCTableProps> = ({
                     <span>{threat.country_code || threat.country || 'Global'}</span>
                   </td>
                   <td className="py-3 px-3 text-slate-400 text-[11px] font-sans">
-                    ThreatView Feed
+                    {threat.mappings && threat.mappings.length > 0
+                      ? threat.mappings
+                          .map((m) => m.source?.name)
+                          .filter(Boolean)
+                          .join(', ') || 'Attributed Source'
+                      : 'Unattributed'}
                   </td>
                   <td className="py-3 px-3 text-slate-400 text-[10px]">
                     {new Date(threat.last_seen).toLocaleDateString()}
