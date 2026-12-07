@@ -83,6 +83,10 @@ class TimelineEventOut(BaseModel):
     title: str
     timestamp: datetime
     description: str
+    source_name: Optional[str] = None
+    old_severity: Optional[str] = None
+    new_severity: Optional[str] = None
+    category: Optional[str] = None
 
 
 class RelatedIntelligenceOut(BaseModel):

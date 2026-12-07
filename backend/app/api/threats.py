@@ -1,10 +1,13 @@
 import math
 from typing import Optional, List
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import or_
 from app.database.session import get_db
-from app.models.domain import Threat, ThreatSource, ThreatSourceMapping, IndicatorType, ThreatType, SeverityLevel
+from app.models.domain import Threat, ThreatSource, ThreatSourceMapping, IndicatorType, ThreatType, SeverityLevel, User
+from app.api.deps import security_scheme
+from app.core.security import decode_access_token
+from app.services.audit import create_audit_log
 from app.schemas.threat import (
     ThreatOut,
     ThreatSourceOut,
@@ -14,10 +17,12 @@ from app.schemas.threat import (
 )
 from app.normalization.validators import clean_defanged_indicator, detect_indicator_type
 from app.ingestors import (
-    DemoFeedIngestor,
     PhishTankIngestor,
     AlienVaultOTXIngestor
 )
+from app.api.deps import get_current_user, get_optional_current_user, require_admin
+from app.core.rate_limit import check_search_rate_limit, check_sync_rate_limit
+from app.services.sync_lock import acquire_sync_all, release_sync_all
 
 router = APIRouter(prefix="/threats", tags=["threats"])
 
@@ -25,12 +30,17 @@ router = APIRouter(prefix="/threats", tags=["threats"])
 @router.get("/search", response_model=ThreatSearchResponseOut)
 def search_threat_indicator(
     indicator: str = Query("", description="Indicator value to investigate (IP, Domain, URL, Hash, Email)"),
+    request: Request = None,
+    _: None = Depends(check_search_rate_limit),
+    optional_user: Optional[User] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
     """
     Searches threat intelligence database for exact or defanged indicator matches.
     Normalizes search input before querying indexed threat records.
+    Records threat search in audit logs safely without sensitive data.
     """
+    current_user_id = optional_user.id if optional_user else None
     raw_query = (indicator or "").strip()
     if not raw_query:
         return ThreatSearchResponseOut(
@@ -91,9 +101,16 @@ def search_threat_indicator(
             for m in threat.mappings:
                 if m.source and m.source.name and m.source.name not in source_names:
                     source_names.append(m.source.name)
-        
-        if not source_names:
-            source_names = ["ThreatView Demo Feed"]
+
+        if raw_query:
+            create_audit_log(
+                db=db,
+                action="THREAT_SEARCH",
+                user_id=current_user_id,
+                details=f"Searched indicator '{cleaned}' (Found: match #{threat.id})",
+                ip_address=request.client.host if request and request.client else None,
+                status="SUCCESS",
+            )
 
         return ThreatSearchResponseOut(
             found=True,
@@ -107,6 +124,16 @@ def search_threat_indicator(
         )
 
     # If not found in database:
+    if raw_query:
+        create_audit_log(
+            db=db,
+            action="THREAT_SEARCH",
+            user_id=current_user_id,
+            details=f"Searched indicator '{cleaned}' (Result: No Match)",
+            ip_address=request.client.host if request and request.client else None,
+            status="SUCCESS",
+        )
+
     return ThreatSearchResponseOut(
         found=False,
         query=raw_query,
@@ -123,6 +150,8 @@ def search_threat_indicator(
 from datetime import datetime, timedelta, timezone
 from app.api.deps import get_current_user
 from app.models.domain import User, UserPlan, UserRole
+from app.schemas.graph import IoCRelationshipGraphOut
+from app.services.relationship_graph import build_ioc_relationship_graph
 
 @router.get("", response_model=ThreatPaginatedResponse)
 def get_threats(
@@ -186,26 +215,48 @@ def get_threat_sources(db: Session = Depends(get_db)):
 
 
 @router.post("/ingest", response_model=IngestionReportOut)
-def run_threat_ingestion(db: Session = Depends(get_db)):
+def run_threat_ingestion(
+    request: Request,
+    _: None = Depends(check_sync_rate_limit),
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
     """
-    Triggers modular threat feed ingestion (Demo Feed, PhishTank, AlienVault OTX).
-    Performs normalization and indicator deduplication.
+    Admin Endpoint: Triggers modular real threat feed ingestion (AlienVault OTX, PhishTank).
+    Performs normalization, indicator validation, and deduplication.
     """
-    ingestors = [
-        DemoFeedIngestor(),
-        PhishTankIngestor(),
-        AlienVaultOTXIngestor(),
-    ]
+    if not acquire_sync_all():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A feed synchronization job is already running.",
+        )
 
-    results = []
-    for ingestor in ingestors:
-        report = ingestor.ingest(db)
-        results.append(report)
+    try:
+        ingestors = [
+            AlienVaultOTXIngestor(),
+            PhishTankIngestor(),
+        ]
 
-    return IngestionReportOut(
-        status="completed",
-        results=results
-    )
+        results = []
+        for ingestor in ingestors:
+            report = ingestor.ingest(db, triggered_by=f"admin:{current_user.email}")
+            results.append(report)
+
+        create_audit_log(
+            db=db,
+            user_id=current_user.id,
+            action="MANUAL_FEED_SYNC_ALL",
+            details=f"Manual ingestion executed via /threats/ingest across {len(ingestors)} real source(s)",
+            ip_address=request.client.host if request and request.client else None,
+            status="SUCCESS",
+        )
+
+        return IngestionReportOut(
+            status="completed",
+            results=results
+        )
+    finally:
+        release_sync_all()
 
 
 from app.schemas.threat import (
@@ -219,6 +270,7 @@ from app.schemas.threat import (
     RelatedIntelligenceOut,
 )
 from app.normalization.risk_score import compute_threatview_risk_score
+from app.services.threat_timeline import build_threat_timeline
 
 
 @router.get("/{threat_id}", response_model=ThreatDetailResponseOut)
@@ -242,15 +294,12 @@ def get_threat_by_id(
             detail=f"Threat indicator with ID {threat_id} not found"
         )
 
-    # 1. Gather mapped feed sources
+    # 1. Gather mapped feed sources (actual database attribution only)
     sources = []
     if threat.mappings:
         for m in threat.mappings:
             if m.source and m.source.name and m.source.name not in sources:
                 sources.append(m.source.name)
-
-    if not sources:
-        sources = ["ThreatView Demo Feed"]
 
     # 2. Calculate transparent ThreatView Risk Score model
     risk_result = compute_threatview_risk_score(
@@ -260,36 +309,8 @@ def get_threat_by_id(
         sources_count=len(sources)
     )
 
-    # 3. Build visual timeline events
-    first_seen_dt = threat.first_seen or threat.created_at
-    last_seen_dt = threat.last_seen or threat.updated_at
-
-    timeline_events = [
-        TimelineEventOut(
-            event_type="FIRST_SEEN",
-            title="First Observed",
-            timestamp=first_seen_dt,
-            description=f"Indicator '{threat.indicator}' first detected in global feeds."
-        ),
-        TimelineEventOut(
-            event_type="SOURCE_DETECTION",
-            title="Feed Source Correlation",
-            timestamp=first_seen_dt,
-            description=f"Correlated across {len(sources)} active feed source(s): {', '.join(sources)}."
-        ),
-        TimelineEventOut(
-            event_type="LAST_SEEN",
-            title="Latest Ingestion Sync",
-            timestamp=last_seen_dt,
-            description="Indicator state refreshed via automated background ETL pipeline."
-        ),
-        TimelineEventOut(
-            event_type="LATEST_ACTIVITY",
-            title="Latest Threat Activity",
-            timestamp=last_seen_dt,
-            description=f"Active severity rating classified as {risk_result.severity} with risk score {risk_result.score}/100."
-        ),
-    ]
+    # 3. Build chronological timeline strictly from actual database records
+    timeline_events = build_threat_timeline(db, threat)
 
     # 4. Query Database for Related Intelligence (No invented relationships)
     same_type_query = (
@@ -323,4 +344,31 @@ def get_threat_by_id(
         timeline=timeline_events,
         related_intelligence=related
     )
+
+
+@router.get("/{threat_id}/graph", response_model=IoCRelationshipGraphOut)
+def get_threat_relationship_graph(
+    threat_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Builds an interactive IoC relationship graph centered around the specified indicator.
+    Strict Evidence Rule: Only relationships supported by database records (URL containment,
+    documented campaign pulse, shared feed external ID, or co-occurring SOC investigation) are returned.
+    """
+    threat = (
+        db.query(Threat)
+        .options(joinedload(Threat.mappings).joinedload(ThreatSourceMapping.source))
+        .filter(Threat.id == threat_id)
+        .first()
+    )
+    if not threat:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Threat indicator not found."
+        )
+
+    return build_ioc_relationship_graph(db, threat)
+
 

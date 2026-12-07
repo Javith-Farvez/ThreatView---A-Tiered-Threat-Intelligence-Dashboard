@@ -10,6 +10,20 @@ from app.models.domain import (
     ThreatSourceMapping,
     SeverityLevel,
     ThreatType,
+    WatchlistItem,
+    Investigation,
+    Alert,
+    AuditLog,
+    FeedSyncLog,
+    UserRole,
+)
+from sqlalchemy import or_
+from app.api.deps import get_optional_current_user
+from app.services.feed_health import (
+    compute_source_health,
+    ensure_default_sources_registered,
+    get_feed_health_overview,
+    get_ingestor_for_source_name,
 )
 from app.schemas.dashboard import (
     DashboardSummaryOut,
@@ -21,6 +35,10 @@ from app.schemas.dashboard import (
     ThreatTypeDistribution,
     DashboardSourceHealthOut,
     SourceHealthItem,
+    DataFreshnessInfo,
+    LastFeedSyncInfo,
+    FeedHealthOverview,
+    RecentActivityItem,
 )
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
@@ -31,17 +49,21 @@ def get_dashboard_summary(
     severity: Optional[SeverityLevel] = Query(None, description="Optional severity filter"),
     threat_type: Optional[ThreatType] = Query(None, description="Optional threat type filter"),
     country_code: Optional[str] = Query(None, description="Optional country code filter"),
+    current_user = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
     """
-    Returns executive summary metrics:
-    - total_threats
-    - critical_threats
-    - high_threats
-    - new_threats_today
-    - active_sources
-    - last_sync
-    Uses database SQL aggregations for maximum query efficiency.
+    Returns executive summary metrics with Feature 8 Enhancements:
+    - total_threats, critical_threats, high_threats, new_threats_today
+    - active_sources, last_sync
+    - data_freshness indicator (LIVE, RECENT, NORMAL, STALE)
+    - last_feed_sync telemetry
+    - active_watchlist_count (user-scoped or global)
+    - open_investigations_count (Open / In Progress / Under Review)
+    - unread_alerts_count (user-scoped or global)
+    - feed_health_summary breakdown (Healthy, Degraded, Failed, Not Configured)
+    - recent_security_activities stream
+    All statistics query the database directly.
     """
     now_utc = datetime.now(timezone.utc)
     start_of_today = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc)
@@ -57,16 +79,23 @@ def get_dashboard_summary(
 
     total_threats = query.scalar() or 0
 
-    # Critical & High counts
+    # Severity breakdown counts (Critical, High, Medium, Low) strictly from DB
     critical_query = db.query(func.count(Threat.id)).filter(Threat.severity == SeverityLevel.CRITICAL.value)
     high_query = db.query(func.count(Threat.id)).filter(Threat.severity == SeverityLevel.HIGH.value)
+    medium_query = db.query(func.count(Threat.id)).filter(Threat.severity == SeverityLevel.MEDIUM.value)
+    low_query = db.query(func.count(Threat.id)).filter(Threat.severity == SeverityLevel.LOW.value)
     
     if country_code:
-        critical_query = critical_query.filter(Threat.country_code == country_code.upper())
-        high_query = high_query.filter(Threat.country_code == country_code.upper())
+        cc = country_code.upper()
+        critical_query = critical_query.filter(Threat.country_code == cc)
+        high_query = high_query.filter(Threat.country_code == cc)
+        medium_query = medium_query.filter(Threat.country_code == cc)
+        low_query = low_query.filter(Threat.country_code == cc)
 
     critical_threats = critical_query.scalar() or 0
     high_threats = high_query.scalar() or 0
+    medium_threats = medium_query.scalar() or 0
+    low_threats = low_query.scalar() or 0
 
     # New threats added or updated today
     new_today_query = db.query(func.count(Threat.id)).filter(Threat.created_at >= start_of_today)
@@ -74,18 +103,146 @@ def get_dashboard_summary(
         new_today_query = new_today_query.filter(Threat.country_code == country_code.upper())
     new_threats_today = new_today_query.scalar() or 0
 
-    # Active sources & last sync timestamp
+    # Active sources & last successful sync timestamp
     active_sources = db.query(func.count(ThreatSource.id)).filter(ThreatSource.enabled == True).scalar() or 0
-    last_sync = db.query(func.max(ThreatSource.last_sync_at)).scalar()
+    last_sync = db.query(func.max(ThreatSource.last_success_at)).scalar() or db.query(func.max(ThreatSource.last_sync_at)).scalar()
+
+    # 1. Data Freshness
+    latest_threat_time = db.query(func.max(Threat.created_at)).scalar()
+    freshness_status = "STALE"
+    age_seconds = None
+    if latest_threat_time:
+        if latest_threat_time.tzinfo is None:
+            latest_threat_time = latest_threat_time.replace(tzinfo=timezone.utc)
+        age_seconds = max(0, int((now_utc - latest_threat_time).total_seconds()))
+        if age_seconds < 600:
+            freshness_status = "LIVE"
+        elif age_seconds < 3600:
+            freshness_status = "RECENT"
+        elif age_seconds < 86400:
+            freshness_status = "NORMAL"
+        else:
+            freshness_status = "STALE"
+
+    data_freshness = DataFreshnessInfo(
+        last_indicator_at=latest_threat_time,
+        freshness_status=freshness_status,
+        age_seconds=age_seconds
+    )
+
+    # 2. Last Feed Synchronization Information
+    latest_sync_log = (
+        db.query(FeedSyncLog)
+        .order_by(FeedSyncLog.completed_at.desc(), FeedSyncLog.id.desc())
+        .first()
+    )
+    last_feed_sync = LastFeedSyncInfo()
+    if latest_sync_log and latest_sync_log.source:
+        last_feed_sync = LastFeedSyncInfo(
+            source_name=latest_sync_log.source.name,
+            sync_at=latest_sync_log.completed_at or latest_sync_log.started_at,
+            duration_ms=latest_sync_log.duration_ms,
+            indicators_collected=latest_sync_log.indicators_collected,
+            status=latest_sync_log.status
+        )
+    elif last_sync:
+        src = db.query(ThreatSource).filter(ThreatSource.last_sync_at == last_sync).first()
+        last_feed_sync = LastFeedSyncInfo(
+            source_name=src.name if src else "Threat Feed",
+            sync_at=last_sync,
+            duration_ms=src.last_duration_ms if src else None,
+            indicators_collected=src.last_indicators_collected if src else None,
+            status="Connected" if (src and src.last_success_at and not src.last_error) else "Degraded"
+        )
+
+    # 3. Active Watchlist Count (strictly user-scoped; 0 when unauthenticated)
+    if current_user:
+        active_watchlist_count = (
+            db.query(func.count(WatchlistItem.id))
+            .filter(WatchlistItem.user_id == current_user.id)
+            .scalar() or 0
+        )
+    else:
+        active_watchlist_count = 0
+
+    # 4. Open Investigations Count (strictly scoped; Admins see all, Analysts see own/assigned)
+    if not current_user:
+        open_investigations_count = 0
+    else:
+        inv_query = db.query(func.count(Investigation.id)).filter(
+            Investigation.status.in_(["Open", "In Progress", "Under Review"])
+        )
+        if current_user.role != UserRole.ADMIN.value:
+            inv_query = inv_query.filter(
+                or_(
+                    Investigation.created_by_id == current_user.id,
+                    Investigation.assigned_to_id == current_user.id,
+                )
+            )
+        open_investigations_count = inv_query.scalar() or 0
+
+    # 5. Unread Alerts Count (strictly user-scoped; 0 when unauthenticated)
+    if current_user:
+        unread_alerts_count = (
+            db.query(func.count(Alert.id))
+            .filter(Alert.user_id == current_user.id, Alert.is_read == False)
+            .scalar() or 0
+        )
+    else:
+        unread_alerts_count = 0
+
+    # 6. Feed Health Summary
+    feed_health_overview = FeedHealthOverview()
+    try:
+        health_list = get_feed_health_overview(db, logs_per_source=1)
+        feed_health_overview = FeedHealthOverview(
+            connected=health_list.summary.connected_count,
+            degraded=health_list.summary.degraded_count,
+            rate_limited=health_list.summary.rate_limited_count,
+            failed=health_list.summary.failed_count,
+            not_configured=health_list.summary.not_configured_count,
+            total_sources=health_list.summary.total_sources
+        )
+    except Exception:
+        pass
+
+    # 7. Recent Security Activities (strictly scoped: Admins see global stream, Users see own events, unauthenticated sees [])
+    recent_security_activities: List[RecentActivityItem] = []
+    if current_user:
+        audit_q = db.query(AuditLog)
+        if current_user.role != UserRole.ADMIN.value:
+            audit_q = audit_q.filter(AuditLog.user_id == current_user.id)
+        audit_rows = audit_q.order_by(AuditLog.created_at.desc()).limit(6).all()
+        for r in audit_rows:
+            recent_security_activities.append(
+                RecentActivityItem(
+                    id=r.id,
+                    action=r.action,
+                    user_name=r.user.name if r.user else "System",
+                    details=r.details,
+                    status=r.status or "SUCCESS",
+                    timestamp=r.created_at
+                )
+            )
 
     return DashboardSummaryOut(
         total_threats=total_threats,
         critical_threats=critical_threats,
         high_threats=high_threats,
+        medium_threats=medium_threats,
+        low_threats=low_threats,
         new_threats_today=new_threats_today,
         active_sources=active_sources,
-        last_sync=last_sync
+        last_sync=last_sync,
+        data_freshness=data_freshness,
+        last_feed_sync=last_feed_sync,
+        active_watchlist_count=active_watchlist_count,
+        open_investigations_count=open_investigations_count,
+        unread_alerts_count=unread_alerts_count,
+        feed_health_summary=feed_health_overview,
+        recent_security_activities=recent_security_activities,
     )
+
 
 
 from app.api.deps import get_current_user
@@ -167,7 +324,8 @@ def get_dashboard_countries(
     db: Session = Depends(get_db)
 ):
     """
-    Returns country threat distribution ordered by threat count descending.
+    Returns actual country threat distribution ordered by threat count descending.
+    Computes genuine critical counts and top threat type from DB records.
     """
     query = db.query(
         Threat.country,
@@ -192,18 +350,38 @@ def get_dashboard_countries(
     total_with_country = (
         db.query(func.count(Threat.id))
         .filter(Threat.country.isnot(None), Threat.country != "")
-        .scalar() or 1
+        .scalar() or 0
     )
 
     country_list = []
-    for c_name, c_code, cnt in results:
-        pct = round((cnt / total_with_country) * 100, 2)
-        country_list.append(CountryThreatCount(
-            country=c_name or "Unknown",
-            country_code=c_code or "XX",
-            count=cnt,
-            percentage=pct
-        ))
+    if total_with_country > 0:
+        for c_name, c_code, cnt in results:
+            pct = round((cnt / total_with_country) * 100, 2)
+            crit_cnt = (
+                db.query(func.count(Threat.id))
+                .filter(
+                    Threat.country == c_name,
+                    Threat.severity == SeverityLevel.CRITICAL.value,
+                )
+                .scalar() or 0
+            )
+            top_type_row = (
+                db.query(Threat.threat_type, func.count(Threat.id).label("tc"))
+                .filter(Threat.country == c_name)
+                .group_by(Threat.threat_type)
+                .order_by(func.count(Threat.id).desc())
+                .first()
+            )
+            from app.ingestors.alienvault import COUNTRY_NAME_TO_ISO
+            resolved_code = c_code or COUNTRY_NAME_TO_ISO.get((c_name or "").strip().lower()) or "XX"
+            country_list.append(CountryThreatCount(
+                country=c_name or "Unknown",
+                country_code=resolved_code,
+                count=cnt,
+                critical_count=crit_cnt,
+                top_threat_type=str(top_type_row[0]) if top_type_row else None,
+                percentage=pct
+            ))
 
     return DashboardCountriesOut(
         total_tracked=total_with_country,
@@ -219,7 +397,7 @@ def get_dashboard_threat_types(
     db: Session = Depends(get_db)
 ):
     """
-    Returns threat category distribution breakdown (Ransomware, Phishing, Malware, Botnet, Trojan, etc.).
+    Returns actual threat category distribution breakdown from DB records.
     """
     query = db.query(
         Threat.threat_type,
@@ -241,16 +419,17 @@ def get_dashboard_threat_types(
         .all()
     )
 
-    total_count = sum(cnt for _, cnt in results) or 1
+    total_count = sum(cnt for _, cnt in results)
 
     distribution = []
-    for cat, cnt in results:
-        pct = round((cnt / total_count) * 100, 2)
-        distribution.append(ThreatTypeDistribution(
-            category=str(cat),
-            count=cnt,
-            percentage=pct
-        ))
+    if total_count > 0:
+        for cat, cnt in results:
+            pct = round((cnt / total_count) * 100, 2)
+            distribution.append(ThreatTypeDistribution(
+                category=str(cat),
+                count=cnt,
+                percentage=pct
+            ))
 
     return DashboardThreatTypesOut(
         total=total_count,
@@ -261,8 +440,10 @@ def get_dashboard_threat_types(
 @router.get("/source-health", response_model=DashboardSourceHealthOut)
 def get_dashboard_source_health(db: Session = Depends(get_db)):
     """
-    Returns source health status, last sync timestamp, records count, and error state for all feeds.
+    Returns source health status, last sync timestamp, last success timestamp, records count, and error state.
+    Statuses: Connected, Failed, Not Configured, Rate Limited, Degraded.
     """
+    ensure_default_sources_registered(db)
     sources = db.query(ThreatSource).order_by(ThreatSource.id.asc()).all()
     
     items = []
@@ -273,18 +454,22 @@ def get_dashboard_source_health(db: Session = Depends(get_db)):
             .scalar() or 0
         )
 
-        if not src.enabled:
-            status_str = "disabled"
-        elif src.last_error:
-            status_str = "error"
-        else:
-            status_str = "healthy"
+        ingestor = get_ingestor_for_source_name(src.name)
+        configured = ingestor.is_configured() if ingestor else False
+        latest_log = (
+            db.query(FeedSyncLog)
+            .filter(FeedSyncLog.source_id == src.id)
+            .order_by(FeedSyncLog.started_at.desc(), FeedSyncLog.id.desc())
+            .first()
+        )
+        health_status, _ = compute_source_health(src, configured, latest_log)
 
         items.append(SourceHealthItem(
             source_id=src.id,
             source=src.name,
-            status=status_str,
+            status=health_status,
             last_sync=src.last_sync_at,
+            last_success=src.last_success_at,
             records=record_count,
             errors=src.last_error
         ))
