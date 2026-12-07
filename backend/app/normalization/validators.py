@@ -14,6 +14,8 @@ EMAIL_REGEX = re.compile(
 MD5_REGEX = re.compile(r'^[a-fA-F0-9]{32}$')
 SHA1_REGEX = re.compile(r'^[a-fA-F0-9]{40}$')
 SHA256_REGEX = re.compile(r'^[a-fA-F0-9]{64}$')
+SHA512_REGEX = re.compile(r'^[a-fA-F0-9]{128}$')
+CVE_REGEX = re.compile(r'^CVE-(?:1999|2\d{3})-\d{4,}$', re.IGNORECASE)
 
 
 def clean_defanged_indicator(indicator: str) -> str:
@@ -88,6 +90,16 @@ def validate_sha256(indicator: str) -> bool:
     return bool(SHA256_REGEX.match(indicator))
 
 
+def validate_sha512(indicator: str) -> bool:
+    return bool(SHA512_REGEX.match(indicator))
+
+
+def validate_cve(indicator: str) -> bool:
+    if not indicator or len(indicator) > 32:
+        return False
+    return bool(CVE_REGEX.match(indicator))
+
+
 def validate_email(indicator: str) -> bool:
     if not indicator or len(indicator) > 254:
         return False
@@ -107,21 +119,54 @@ def detect_indicator_type(raw_indicator: str) -> Tuple[bool, Optional[IndicatorT
     if validate_ipv4(indicator) or validate_ipv6(indicator):
         return True, IndicatorType.IP
 
-    # 2. Check Hashes (MD5, SHA1, SHA256)
-    if validate_md5(indicator) or validate_sha1(indicator) or validate_sha256(indicator):
+    # 2. Check Hashes (MD5, SHA1, SHA256, SHA512)
+    if (
+        validate_md5(indicator)
+        or validate_sha1(indicator)
+        or validate_sha256(indicator)
+        or validate_sha512(indicator)
+    ):
         return True, IndicatorType.HASH
 
-    # 3. Check Email Addresses
+    # 3. Check CVE Identifiers
+    if validate_cve(indicator):
+        return True, IndicatorType.CVE
+
+    # 4. Check Email Addresses
     if validate_email(indicator):
         return True, IndicatorType.EMAIL
 
-    # 4. Check URLs
+    # 5. Check URLs
     if validate_url(indicator):
         return True, IndicatorType.URL
 
-    # 5. Check Domain Names
+    # 6. Check Domain Names
     if validate_domain(indicator):
         return True, IndicatorType.DOMAIN
 
     # Malformed indicator
     return False, None
+
+
+def extract_domain_from_url(url: str) -> Optional[str]:
+    """
+    Extracts the host domain name from a URL, stripping credentials, ports, and defanging.
+    Returns None if the host is an IP address or malformed.
+    """
+    cleaned = clean_defanged_indicator(url)
+    try:
+        parsed = urlparse(cleaned)
+        netloc = parsed.netloc or ""
+        # Strip user:pass@ if present
+        if "@" in netloc:
+            netloc = netloc.split("@")[-1]
+        # Strip port if present
+        if ":" in netloc:
+            netloc = netloc.split(":")[0]
+        netloc = netloc.strip().lower()
+        if netloc and validate_domain(netloc):
+            return netloc
+        return None
+    except Exception:
+        return None
+

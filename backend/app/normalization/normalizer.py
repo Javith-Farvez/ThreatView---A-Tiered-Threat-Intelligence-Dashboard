@@ -152,6 +152,8 @@ def normalize_record(
     # 3. Standardize indicator casing
     if detected_type in [IndicatorType.DOMAIN, IndicatorType.EMAIL, IndicatorType.HASH]:
         clean_val = clean_val.lower()
+    elif detected_type == IndicatorType.CVE:
+        clean_val = clean_val.upper()
 
     # 4. Standardize Threat Type & Severity
     raw_threat_type = raw_record.get("threat_type") or raw_record.get("category") or raw_record.get("type")
