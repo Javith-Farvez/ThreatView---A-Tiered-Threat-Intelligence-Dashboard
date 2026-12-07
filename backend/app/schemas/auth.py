@@ -1,15 +1,18 @@
 from datetime import datetime
-from pydantic import BaseModel, EmailStr, Field
+from typing import Optional
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from app.models.domain import UserRole, UserPlan, IndustryType
 
 
 class UserRegister(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     name: str = Field(..., min_length=2, max_length=255, description="Full Name")
     email: EmailStr = Field(..., description="Valid Email Address")
     password: str = Field(..., min_length=8, max_length=128, description="Password (8-128 characters)")
     industry: IndustryType = Field(default=IndustryType.OTHER, description="Industry sector")
-    role: UserRole = Field(default=UserRole.USER, description="User role")
-    plan: UserPlan = Field(default=UserPlan.FREE, description="User subscription plan")
+    role: Optional[str] = Field(default=None, description="Ignored/rejected if privileged; public registration always assigns USER")
+    plan: Optional[str] = Field(default=None, description="Ignored/rejected if privileged; public registration always assigns FREE")
 
 
 class UserLogin(BaseModel):

@@ -1,11 +1,14 @@
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from app.database.session import get_db
-from app.models.domain import User
+from app.models.domain import User, UserRole, UserPlan, RevokedToken
 from app.schemas.auth import UserRegister, UserLogin, UserOut, Token
-from app.core.security import hash_password, verify_password, create_access_token
+from app.core.security import hash_password, verify_password, create_access_token, decode_access_token
 from app.services.audit import create_audit_log
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, security_scheme
+from app.core.rate_limit import check_auth_rate_limit, check_register_rate_limit
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
@@ -14,13 +17,32 @@ router = APIRouter(prefix="/auth", tags=["authentication"])
 def register_user(
     user_in: UserRegister,
     request: Request,
+    _: None = Depends(check_register_rate_limit),
     db: Session = Depends(get_db)
 ):
     """
     Registers a new ThreatView user.
-    Checks for duplicate email, hashes password securely, logs audit event,
-    and returns JWT access token along with user profile.
+    Public registration strictly assigns USER role and FREE plan; client-supplied
+    privileged role/plan escalation attempts (ADMIN/PRO) are rejected.
     """
+    # Reject explicit privilege escalation attempts via public registration
+    supplied_role = (user_in.role or "").strip().upper()
+    supplied_plan = (user_in.plan or "").strip().upper()
+    if (supplied_role and supplied_role != UserRole.USER.value) or (
+        supplied_plan and supplied_plan != UserPlan.FREE.value
+    ):
+        create_audit_log(
+            db,
+            action="PRIVILEGE_ESCALATION_BLOCKED",
+            details=f"Rejected public registration privilege escalation attempt for '{user_in.email}'",
+            ip_address=request.client.host if request.client else None,
+            status="FAILURE",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration only permits USER role and FREE plan.",
+        )
+
     # 1. Check duplicate email
     existing_user = db.query(User).filter(User.email == user_in.email.lower()).first()
     if existing_user:
@@ -38,13 +60,13 @@ def register_user(
     # 2. Hash password securely
     hashed_pwd = hash_password(user_in.password)
     
-    # 3. Create user entity
+    # 3. Create user entity — strictly hardcoded to USER / FREE
     user = User(
         name=user_in.name.strip(),
         email=user_in.email.lower().strip(),
         password_hash=hashed_pwd,
-        role=user_in.role.value if hasattr(user_in.role, 'value') else str(user_in.role),
-        plan=user_in.plan.value if hasattr(user_in.plan, 'value') else str(user_in.plan),
+        role=UserRole.USER.value,
+        plan=UserPlan.FREE.value,
         industry=user_in.industry.value if hasattr(user_in.industry, 'value') else str(user_in.industry),
         is_active=True
     )
@@ -70,8 +92,6 @@ def register_user(
     )
 
 
-from app.core.rate_limit import check_auth_rate_limit
-
 @router.post("/login", response_model=Token)
 def login_user(
     credentials: UserLogin,
@@ -94,7 +114,8 @@ def login_user(
             action="USER_LOGIN_FAILED",
             user_id=user.id if user else None,
             details=f"Failed login attempt for email '{credentials.email}'",
-            ip_address=request.client.host if request.client else None
+            ip_address=request.client.host if request.client else None,
+            status="FAILURE",
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -103,6 +124,14 @@ def login_user(
         )
 
     if not user.is_active:
+        create_audit_log(
+            db,
+            action="USER_LOGIN_FAILED",
+            user_id=user.id,
+            details="Login rejected: account is inactive",
+            ip_address=request.client.host if request.client else None,
+            status="FAILURE",
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="User account is inactive"
@@ -114,7 +143,8 @@ def login_user(
         action="USER_LOGIN_SUCCESS",
         user_id=user.id,
         details=f"User successfully authenticated via email '{user.email}'",
-        ip_address=request.client.host if request.client else None
+        ip_address=request.client.host if request.client else None,
+        status="SUCCESS",
     )
 
     token = create_access_token(subject=user.id)
@@ -142,3 +172,52 @@ def get_user_profile(
         ip_address=request.client.host if request.client else None
     )
     return UserOut.model_validate(current_user)
+
+
+@router.post("/logout")
+def logout_user(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Revokes the active JWT (by jti) server-side and records user logout in the audit trail.
+    """
+    now_utc = datetime.now(timezone.utc)
+    if credentials and credentials.credentials:
+        payload = decode_access_token(credentials.credentials)
+        if payload and payload.get("jti"):
+            jti = str(payload["jti"])
+            exp_raw = payload.get("exp")
+            expires_at = (
+                datetime.fromtimestamp(exp_raw, tz=timezone.utc)
+                if isinstance(exp_raw, (int, float))
+                else now_utc
+            )
+            # Prune expired entries to keep revocation store compact
+            db.query(RevokedToken).filter(
+                RevokedToken.expires_at.isnot(None),
+                RevokedToken.expires_at < now_utc,
+            ).delete(synchronize_session=False)
+
+            if not db.query(RevokedToken.id).filter(RevokedToken.jti == jti).first():
+                db.add(
+                    RevokedToken(
+                        jti=jti,
+                        user_id=current_user.id,
+                        expires_at=expires_at,
+                        revoked_at=now_utc,
+                    )
+                )
+                db.commit()
+
+    create_audit_log(
+        db,
+        action="USER_LOGOUT",
+        user_id=current_user.id,
+        details=f"User {current_user.email} logged out and JWT revoked",
+        ip_address=request.client.host if request.client else None,
+        status="SUCCESS",
+    )
+    return {"message": "Successfully logged out."}
