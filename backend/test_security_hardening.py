@@ -597,6 +597,55 @@ def run_tests():
         else:
             record_fail("Production DB fail-fast", f"rc={prod_probe.returncode}, out={combined_probe[:240]}")
 
+        # Development fallback is explicit (IS_SQLITE_FALLBACK=True + redacted PG_CONNECTION_ERROR),
+        # and DISABLE_PG_SQLITE_FALLBACK=true refuses silent fallback in dev as well.
+        dev_fb_env = os.environ.copy()
+        dev_fb_env.update({
+            "DISABLE_SQLALCHEMY_CEXT": "1",
+            "ENVIRONMENT": "development",
+            "DATABASE_URL": "postgresql+psycopg2://pguser:SuperSecretPgPass@db.internal:5432/threatview",
+        })
+        dev_fb_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sqlalchemy; orig=sqlalchemy.create_engine; sqlalchemy.create_engine=lambda *a,**kw: (_ for _ in ()).throw(RuntimeError('pg timeout SuperSecretPgPass')) if a and 'postgresql' in a[0] else orig(*a,**kw); import app.database.session as s; print('FB:', s.IS_SQLITE_FALLBACK, 'ERR:', s.PG_CONNECTION_ERROR)",
+            ],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=dev_fb_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        fb_out = (dev_fb_probe.stdout or "") + (dev_fb_probe.stderr or "")
+        if (
+            dev_fb_probe.returncode == 0
+            and "FB: True" in fb_out
+            and "RuntimeError: pg timeout" in fb_out
+            and "SuperSecretPgPass" not in fb_out
+        ):
+            record_pass("Development SQLite fallback exposes explicit redacted PG_CONNECTION_ERROR & IS_SQLITE_FALLBACK=True")
+        else:
+            record_fail("Development explicit fallback", f"rc={dev_fb_probe.returncode}, out={fb_out[:240]}")
+
+        strict_dev_env = {**dev_fb_env, "DISABLE_PG_SQLITE_FALLBACK": "true"}
+        strict_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sqlalchemy; sqlalchemy.create_engine = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('pg refused')); import app.database.session",
+            ],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=strict_dev_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if strict_probe.returncode != 0 and "RuntimeError" in (strict_probe.stdout + strict_probe.stderr):
+            record_pass("DISABLE_PG_SQLITE_FALLBACK=true blocks SQLite fallback even in development mode")
+        else:
+            record_fail("Strict PostgreSQL flag", f"rc={strict_probe.returncode}")
+
         # Non-destructive genuine threat migration transfers 671 genuine IoCs and omits historical QA users/alerts
         import tempfile
         from pathlib import Path
