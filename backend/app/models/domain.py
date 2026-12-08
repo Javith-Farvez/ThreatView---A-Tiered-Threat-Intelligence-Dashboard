@@ -144,7 +144,7 @@ class Threat(Base):
     __tablename__ = "threats"
 
     id = Column(Integer, primary_key=True, index=True)
-    indicator = Column(String(255), unique=True, index=True, nullable=False)
+    indicator = Column(String(2048), unique=True, index=True, nullable=False)
     indicator_type = Column(String(50), index=True, nullable=False, default=IndicatorType.IP.value)
     threat_type = Column(String(50), index=True, nullable=False, default=ThreatType.SUSPICIOUS.value)
     severity = Column(String(50), index=True, nullable=False, default=SeverityLevel.MEDIUM.value)
@@ -250,7 +250,7 @@ class WatchlistItem(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    indicator = Column(String(255), nullable=False, index=True)
+    indicator = Column(String(2048), nullable=False, index=True)
     indicator_type = Column(String(50), nullable=False, index=True)
     note = Column(Text, nullable=True)
     threat_id = Column(Integer, ForeignKey("threats.id", ondelete="SET NULL"), nullable=True, index=True)
