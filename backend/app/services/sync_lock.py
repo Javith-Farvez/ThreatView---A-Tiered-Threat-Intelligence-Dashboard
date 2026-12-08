@@ -34,8 +34,10 @@ def _get_redis_client():
 
         client = redis.Redis.from_url(
             redis_url,
-            socket_connect_timeout=1.0,
-            socket_timeout=1.0,
+            socket_connect_timeout=5.0,
+            socket_timeout=5.0,
+            health_check_interval=30,
+            retry_on_timeout=True,
             decode_responses=True,
         )
         client.ping()
