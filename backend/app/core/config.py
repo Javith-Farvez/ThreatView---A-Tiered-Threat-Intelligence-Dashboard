@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from typing import List, Any
+from urllib.parse import quote
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,6 +17,62 @@ DEFAULT_INSECURE_SECRET_KEYS = {
     "changeme",
     "secret",
 }
+
+_UNSAFE_USERINFO_CHARS = set("@:/?#[]!$&'()*+,;= ")
+
+
+def normalize_database_url(raw_url: str) -> str:
+    """
+    Normalize PostgreSQL URLs to explicitly use psycopg2, safely URL-encode
+    unencoded special characters in userinfo/passwords, and ensure sslmode=require
+    for managed Supabase PostgreSQL endpoints.
+    """
+    cleaned = (raw_url or "").strip()
+    if not cleaned or cleaned.startswith("sqlite"):
+        return cleaned
+
+    if cleaned.startswith("postgres://"):
+        cleaned = "postgresql+psycopg2://" + cleaned[len("postgres://"):]
+    elif cleaned.startswith("postgresql://"):
+        cleaned = "postgresql+psycopg2://" + cleaned[len("postgresql://"):]
+
+    if "://" not in cleaned or not cleaned.startswith("postgresql+psycopg2://"):
+        return cleaned
+
+    scheme, rest = cleaned.split("://", 1)
+    if "/" in rest:
+        authority, path_and_query = rest.split("/", 1)
+        path_suffix = "/" + path_and_query
+    elif "?" in rest:
+        authority, query_part = rest.split("?", 1)
+        path_suffix = "?" + query_part
+    else:
+        authority = rest
+        path_suffix = ""
+
+    if "@" in authority:
+        # Split on the rightmost '@' so unencoded '@' inside password still parses
+        userinfo, host_port = authority.rsplit("@", 1)
+        if ":" in userinfo:
+            user, raw_password = userinfo.split(":", 1)
+            if any(ch in user for ch in _UNSAFE_USERINFO_CHARS):
+                user = quote(user, safe="")
+            if any(ch in raw_password for ch in _UNSAFE_USERINFO_CHARS):
+                raw_password = quote(raw_password, safe="")
+            authority = f"{user}:{raw_password}@{host_port}"
+        else:
+            if any(ch in userinfo for ch in _UNSAFE_USERINFO_CHARS):
+                userinfo = quote(userinfo, safe="")
+            authority = f"{userinfo}@{host_port}"
+    else:
+        host_port = authority
+
+    normalized = f"{scheme}://{authority}{path_suffix}"
+    host_only = host_port.rsplit(":", 1)[0].lower()
+    if (host_only.endswith(".supabase.co") or host_only.endswith(".supabase.com")) and "sslmode=" not in normalized.lower():
+        sep = "&" if "?" in normalized else "?"
+        normalized = f"{normalized}{sep}sslmode=require"
+    return normalized
 
 
 class Settings(BaseSettings):
@@ -80,6 +137,11 @@ class Settings(BaseSettings):
         ],
         validation_alias=AliasChoices("CORS_ORIGINS", "CORS_ALLOWED_ORIGINS"),
     )
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def sanitize_database_url(cls, v: Any) -> str:
+        return normalize_database_url(str(v or ""))
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
